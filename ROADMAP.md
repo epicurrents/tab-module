@@ -36,6 +36,18 @@ The piece that decides the order is the worker. This package ships none: the ser
 
 The package is not published, so none of its surface is a commitment yet. `getRows` and `addSections` are called by nothing, here or in the interface.
 
+## Subcontexts are to be retired
+
+The subcontext model makes the table the parent of the studies its values came from, and the values exist twice: as literals in the cells and as fields on the child resources. Moving a marker on a child updates neither copy, so the table cannot follow the measurements it shows.
+
+The replacement inverts the relation. A composite resource in a module of its own owns the measurements as child resources and the tables as children derived from them, and activates a default child when it is activated — a summary table for an examination, a single measurement where that is the point of the study. A table cell then holds a binding to a measure of a child (which child, which site or segment, which measure) instead of a value, and the table recomputes the cells whose source reports a change. Derived cells are read-only; an input cell such as a segment distance writes back to the child. This module resolves bindings through an interface the children implement and stays ignorant of what they measure; a table from a plain tabular source keeps literal values.
+
+What goes: `subcontext` on cells, sections and tables (core's table types carry it), `subcontexts`, `addSubcontexts`, `removeSubcontexts`, `loadSubcontextFromTemplate`, `setActiveSubcontext`, and the `studies` field of the setup reply. The interface's tab viewer navigates from a cell through its binding to the composite's child. Nothing outside this package and the interface reads the subcontext surface, and the package is unpublished, so the removal needs no deprecation period.
+
+## Deferred
+
+- **A plain-text rendering of a table.** A method that writes a table as fixed-width ASCII, for the console or any consumer without an interface. It renders from the resource state, bound cells resolved, which is the test of the claim that a table is complete without the interface. Not a priority.
+
 ## What no test covers
 
 The suite drives the real resource, table, service and loader, with the worker as the only double, so what is left out is what needs the worker to be real.
