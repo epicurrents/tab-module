@@ -35,10 +35,14 @@ let resource: TabularData
 
 const table = (name: string) => new TabDataTable(name, columns, name, [section('main', [row(1, 'a', true)])])
 
+/** A loaded resource: its worker has been set up and answered with no tables. */
 const makeResource = async (source: StudyContext = study()) => {
     worker = workerDouble()
-    const tabular = new TabularData('Test resource', source, worker.asWorker)
-    await tabular.prepare()
+    const tabular = new TabularData('Test resource', source, () => worker.asWorker)
+    const loading = tabular.load()
+    await settle()
+    worker.worker.replyTo('setup-worker', { studies: {}, tables: [] })
+    await loading
     return tabular
 }
 
@@ -218,7 +222,7 @@ describe('TabularData', () => {
         })
 
         it('reports nothing of its own before the resource is ready', () => {
-            const loading = new TabularData('Loading', study(), workerDouble().asWorker)
+            const loading = new TabularData('Loading', study(), () => workerDouble().asWorker)
             expect([...loading.getMainProperties().keys()]).not.toContain('{n} tables')
         })
 
@@ -334,20 +338,53 @@ describe('TabularData', () => {
             expect(resource.subcontexts.get('child')).toBe(sub)
         })
 
+        it('starts no worker when it is created', () => {
+            const getWorker = vi.fn(() => workerDouble().asWorker)
+            const unloaded = new TabularData('Unloaded', study(), getWorker)
+            expect(getWorker).not.toHaveBeenCalled()
+            expect(unloaded.state).toBe('added')
+        })
+
+        it('reports itself ready only once the worker has answered with the tables', async () => {
+            const double = workerDouble()
+            const tabular = new TabularData('Loading', study(), () => double.asWorker)
+            const loading = tabular.load()
+            await settle()
+            expect(tabular.state).toBe('loading')
+            double.worker.replyTo('setup-worker', {
+                tables: [{ configuration: columns, label: 'First', name: 'first', sections: [] }],
+            })
+            expect(await loading).toBe(true)
+            expect(tabular.state).toBe('ready')
+            expect(tabular.tables.map(t => t.name)).toEqual(['first'])
+        })
+
         it('loads on activation', async () => {
+            const double = workerDouble()
+            const tabular = new TabularData('Loading', study(), () => double.asWorker)
+            tabular.isActive = true
+            await settle()
+            expect(double.worker.postedFor('setup-worker')).toHaveLength(1)
+            expect(tabular.state).toBe('loading')
+        })
+
+        it('does not load again once it has loaded', async () => {
             resource.isActive = true
             await settle()
             expect(worker.worker.postedFor('setup-worker')).toHaveLength(1)
         })
 
-        it('does not load again once the service is set up', async () => {
-            const loading = resource.loadStudyData()
+        it('takes the preliminary table count of a listed resource from the study it reads', async () => {
+            const double = workerDouble()
+            const tabular = new TabularData('Listed', undefined, () => double.asWorker)
+            const source = study()
+            source.meta = { numTables: 5 }
+            tabular.source = source
+            const loading = tabular.load()
             await settle()
-            worker.worker.replyTo('setup-worker', { studies: {}, tables: [] })
+            double.worker.replyTo('setup-worker', { studies: {}, tables: [] })
             await loading
-            resource.isActive = true
-            await settle()
-            expect(worker.worker.postedFor('setup-worker')).toHaveLength(1)
+            expect(tabular.numTables).toBe(5)
         })
 
         it('monitors the tables it built, so activating one deactivates the rest', async () => {
@@ -371,7 +408,8 @@ describe('TabularData', () => {
             const first = resource.loadStudyData()
             const second = resource.loadStudyData()
             await settle()
-            expect(worker.worker.postedFor('setup-worker')).toHaveLength(1)
+            // One for the load that made the resource, one for these two.
+            expect(worker.worker.postedFor('setup-worker')).toHaveLength(2)
             worker.worker.replyTo('setup-worker', {
                 tables: [{ configuration: columns, label: 'First', name: 'first', sections: [] }],
             })
@@ -389,10 +427,16 @@ describe('TabularData', () => {
         })
 
         it('goes to the error state instead of throwing when there is no worker to set up', async () => {
-            const orphan = new TabularData('Orphan', study(), null as unknown as Worker)
-            await orphan.prepare()
-            await orphan.loadStudyData()
+            const orphan = new TabularData('Orphan', study(), () => null)
+            expect(await orphan.load()).toBe(false)
             expect(orphan.state).toBe('error')
+            expect(orphan.errorReason).toBe('No file worker.')
+        })
+
+        it('refuses to save the annotations of a resource that has not loaded', async () => {
+            const unloaded = new TabularData('Unloaded', study(), () => workerDouble().asWorker)
+            unloaded.labels = [{ name: 'label' }] as DataResource['labels']
+            await expect(unloaded.saveAnnotationsToDataset()).rejects.toThrow('The resource has not loaded.')
         })
     })
 

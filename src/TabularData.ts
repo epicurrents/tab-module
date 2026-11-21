@@ -28,38 +28,43 @@ const SCOPE = 'TabularData'
 export default class TabularData extends GenericDocumentResource implements TabularDataResource {
 
     protected _activeTable: TabularDataTable | null = null
+    /** Gives the worker the service runs on, asked for only when the resource loads. */
+    protected _getWorker: (() => Worker | null) | null
     /** The load in flight, which a second caller joins rather than starting another. */
     protected _loading: Promise<void> | null = null
     protected _monitorActiveTable = true
     /** Preliminary number of tables before loading the actual data. */
     protected _numTables = 0
-    protected _service: TabularDataService
+    protected _service: TabularDataService | null = null
     protected _subcontexts: Map<string, DataResource> = new Map()
     protected _tables: TabularDataTable[] = []
     /**
-     * Create a new tabular data resource.
+     * Create a new tabular data resource. It starts no worker: the service is created, and the worker set up with the
+     * study's tables, when the resource loads.
      * @param name - Resource name; this will be displayed in the UI.
-     * @param source - Data source as a study context.
-     * @param worker - Worker to use for data operations.
+     * @param source - Data source as a study context; absent for a listed resource until its study is read.
+     * @param getWorker - Gives the worker to use for data operations when the resource loads.
      */
-    constructor (name: string, source: StudyContext, worker: Worker) {
+    constructor (name: string, source?: StudyContext, getWorker?: () => Worker | null) {
         super(name, 'tab', 'tab', source)
-        this._service = new TabDataService(worker)
-        const meta = source.meta as Partial<TabularDataResource>
-        if (meta?.numTables) {
-            this._numTables = meta.numTables
+        this._getWorker = getWorker ?? null
+        if (source) {
+            this._readSource(source)
         }
-        // Load resource on activation.
+        // Load a resource activated before it has loaded. One with no study to read has nothing to load.
         this.addEventListener(TabularData.EVENTS.ACTIVATE, () => {
-            if (this._service.isReady || this._state !== 'ready') {
+            if (!this._source && !this.isListed) {
                 return
             }
             // A listener returns nothing, so the load reports its own outcome through the resource
             // state and the promise is dropped deliberately rather than by omission.
-            void this.loadStudyData()
+            void this.load()
         }, this.id)
         // Send updated labels to service.
         this.onPropertyChange('labels', (value) => {
+            if (!this._service) {
+                return
+            }
             // This one has no caller to report to, so the rejection is handled here. Left alone it
             // is an unhandled rejection in an event handler, which no consumer can catch.
             this._service.saveAnnotations({
@@ -198,6 +203,46 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         return props
     }
 
+    /**
+     * Create the service and set the worker up with the study in `_source`, which loads the tables. A listed resource
+     * also takes its preliminary table count from the study its listing read.
+     */
+    protected async _load () {
+        if (!this._source) {
+            Log.error(`Cannot load the tab data resource ${this.name}; it has no source study.`, SCOPE)
+            this._errorReason = 'Resource has no study.'
+            return false
+        }
+        if (!this._numTables) {
+            this._readSource(this._source)
+        }
+        await this.loadStudyData(this._source)
+        return this._state !== 'error'
+    }
+
+    /**
+     * Read the preliminary table count from *source*'s metadata.
+     */
+    protected _readSource (source: StudyContext) {
+        const meta = source.meta as Partial<TabularDataResource> | undefined
+        if (meta?.numTables) {
+            this._numTables = meta.numTables
+        }
+    }
+
+    /**
+     * The service, created from the worker getter on first use; null when there is no worker to create it with.
+     */
+    protected _requireService () {
+        if (!this._service) {
+            const worker = this._getWorker?.() ?? null
+            if (worker) {
+                this._service = new TabDataService(worker)
+            }
+        }
+        return this._service
+    }
+
     async loadStudyData (source: StudyContext = this._source as StudyContext) {
         if (this._loading) {
             // The setup commission is what loads the data, and a second one would build the tables
@@ -222,8 +267,15 @@ export default class TabularData extends GenericDocumentResource implements Tabu
      * @param source - The study source to set the worker up for.
      */
     protected async _loadStudyData (source: StudyContext) {
+        const service = this._requireService()
+        if (!service) {
+            Log.error(`Cannot load the data of ${this.name}; there is no file worker for it.`, SCOPE)
+            this.errorReason = 'No file worker.'
+            this.state = 'error'
+            return
+        }
         this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'before')
-        const response = await this._service.setupWorker(source)
+        const response = await service.setupWorker(source)
         // Worker setup loads all the necessary data.
         if (response.success) {
             const tables = response.tables.map((template, i) => new TabDataTable(
@@ -248,8 +300,10 @@ export default class TabularData extends GenericDocumentResource implements Tabu
                     loaded.push(...resources.filter(resource => resource?.id) as DataResource[])
                 }
                 this.addSubcontexts(...loaded.map(s => [s.id, s] as [string, DataResource]))
-                // Notify about subcontext change.
-                this.dispatchPropertyChangeEvent('state', 'ready', 'ready')
+                // Notify about the subcontext change. A resource still loading announces it when it becomes ready.
+                if (this._state === 'ready') {
+                    this.dispatchPropertyChangeEvent('state', 'ready', 'ready')
+                }
             }
         } else {
             this.state = 'error'
@@ -275,8 +329,8 @@ export default class TabularData extends GenericDocumentResource implements Tabu
     }
 
     prepare (): Promise<boolean> {
-        this.state = 'ready'
-        return Promise.resolve(true)
+        // Ready means the tables are in, so preparing is loading.
+        return this.load()
     }
 
     removeSubcontexts (...resources: (string | DataResource)[]) {
@@ -322,6 +376,9 @@ export default class TabularData extends GenericDocumentResource implements Tabu
     }
 
     saveAnnotationsToDataset () {
+        if (!this._service) {
+            return Promise.reject(new Error('The resource has not loaded.'))
+        }
         return this._service.saveAnnotations({
             events: [],
             id: this.id,

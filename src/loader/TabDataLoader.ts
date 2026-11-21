@@ -12,6 +12,7 @@ import type {
     FileFormatImporter,
     FileSystemItem,
     StudyContext,
+    StudyListing,
 } from '@epicurrents/core/types'
 import type { TabularDataResource } from '#types'
 import TabularData from '#root/src/TabularData'
@@ -26,6 +27,21 @@ export default class TabDataLoader extends GenericStudyLoader {
 
     get resourceModality () {
         return 'tab'
+    }
+
+    /**
+     * The importer's worker for this loader. The worker is the consumer's: this package ships none, so the importer
+     * is asked for the one registered under this loader's own modality, and a resource asks for it when it loads.
+     */
+    protected _getFileWorker () {
+        return this._studyImporter?.getFileTypeWorker(`tab-${this.supportedModalities[0]}`) ?? null
+    }
+
+    createListedResource (listing: StudyListing) {
+        const tab = new TabularData(listing.name, undefined, () => this._getFileWorker())
+        // Kept out of `_resources`: that list is what a read study's resource is found in by index, and a listing
+        // entered between a read and its `getResource` would take the read study's place.
+        return tab
     }
 
     async getResource (idx: number | string = -1): Promise<TabularDataResource | null> {
@@ -43,20 +59,13 @@ export default class TabDataLoader extends GenericStudyLoader {
             )
             return null
         }
-        // The worker is the consumer's: this package ships none, so the importer is asked for the
-        // one registered under this loader's own modality. A consumer that registers none gets a
-        // refusal here rather than a resource with no source to read.
-        const worker = this._studyImporter?.getFileTypeWorker(`tab-${this.supportedModalities[0]}`)
-        if (!worker) {
-            Log.error(`Study loader does not have a file worker.`, SCOPE)
-            return null
-        }
+        // Built unloaded, as a listed resource is: the loader that opened the study loads it straight after.
         const tab = new TabularData(
             this._study.name,
             this._study,
-            worker,
+            () => this._getFileWorker(),
         )
-        tab.source = this._study
+        tab.state = 'loaded'
         this._resources.push(tab)
         // Clear the loaded study.
         this._study = null

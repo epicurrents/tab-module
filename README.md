@@ -7,7 +7,7 @@ Makes tabular data a resource modality in the Epicurrents viewer. A study loaded
 | Export | What it is |
 |---|---|
 | `TabularData` | The resource. Holds the tables, the active one among them, and the subcontexts they point at. |
-| `TabDataLoader` | The study loader. Stamps the `tab` modality onto a loaded study and builds the resource from it. |
+| `TabDataLoader` | The study loader. Stamps the `tab` modality onto a loaded study and builds the resource from it unloaded, or from a host's listing. |
 | `runtime`, `settings`, `modality` | What an application registers to make the modality known. |
 | `TabularDataResource`, `TabularDataTable`, `TabularDataService`, … (`./types`) | Types, including the worker protocol below. |
 
@@ -24,7 +24,7 @@ The module declares no display properties of its own, so a property mutation add
 
 ## The worker is the consumer's
 
-This package ships no worker. The resource reads through one the application registers with its study importer, and the loader asks for it under the key `tab-tab` — the modality, prefixed — so a consumer registers it with `setWorkerOverride('tab-tab', …)`. A loader whose importer has no worker to give refuses to build the resource rather than returning one with nothing to read.
+This package ships no worker. The resource reads through one the application registers with its study importer, and the loader asks for it under the key `tab-tab` — the modality, prefixed — so a consumer registers it with `setWorkerOverride('tab-tab', …)`. The resource asks for it when it loads, and one whose importer has no worker to give fails its load into the error state.
 
 What that worker has to answer is the commission protocol:
 
@@ -34,7 +34,7 @@ What that worker has to answer is the commission protocol:
 | `get-rows` | `result`, the rows of the range asked for |
 | `save-annotations` | acknowledged, or `error` with the reason |
 
-The setup commission carries the source url, its auth header and the clonable settings snapshot, and loading the data is part of it: the resource builds its tables as the setup resolves rather than from a later commission. A setup the worker refuses leaves the resource in the error state carrying the reason — the setup resolves a reply either way and never rejects, because the resource branches on `success` rather than catching. Saving annotations is the one commission that does reject, since it answers with nothing else to carry a reason.
+The setup commission carries the source url, its auth header and the clonable settings snapshot, and loading the data is part of it: the resource builds its tables as the setup resolves rather than from a later commission. The setup is the resource's load, so a resource reports `ready` only once its tables are in. A setup the worker refuses leaves the resource in the error state carrying the reason — the setup resolves a reply either way and never rejects, because the resource branches on `success` rather than catching. Saving annotations is the one commission that does reject, since it answers with nothing else to carry a reason.
 
 ## Tables
 

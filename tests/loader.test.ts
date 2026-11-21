@@ -3,8 +3,8 @@
  * Tests for the study loader.
  *
  * The loader's own work is small: it stamps the modality onto whatever the generic loader returns
- * and constructs the resource, which is the step that needs a worker. The cases are about the
- * refusals, because each of them is a path that returns null rather than a half-built resource.
+ * and constructs the resource unloaded, from a loaded study or from a listing, handing it the way
+ * to its worker. The refusals are paths that return null rather than a half-built resource.
  * @package    epicurrents/tab-module
  * @copyright  2026 Sampsa Lohi
  * @license    Apache-2.0
@@ -77,10 +77,13 @@ describe('TabDataLoader', () => {
             expect(await loader.getResource(0)).toBe(resource)
         })
 
-        it('asks the importer for the worker of its own modality', async () => {
+        it('asks the importer for the worker of its own modality, and only when the resource loads', async () => {
             const requested = makeLoader()
             withStudy()
-            await loader.getResource()
+            const resource = await loader.getResource()
+            expect(resource?.state).toBe('loaded')
+            expect(requested).toEqual([])
+            void resource?.load()
             expect(requested).toEqual(['tab-tab'])
         })
 
@@ -93,10 +96,23 @@ describe('TabDataLoader', () => {
             await expect(loader.getResource()).resolves.toBe(null)
         })
 
-        it('answers null when the importer has no worker to give', async () => {
+        it('fails the load when the importer has no worker to give', async () => {
             makeLoader(null)
             withStudy()
-            await expect(loader.getResource()).resolves.toBe(null)
+            const resource = await loader.getResource()
+            expect(await resource?.load()).toBe(false)
+            expect(resource?.state).toBe('error')
+        })
+
+        it('lists a resource that has read nothing and asked for no worker', async () => {
+            const requested = makeLoader()
+            const listed = loader.createListedResource({ loader: 'tab', name: 'Listed', source: 'x' })
+            expect(listed).toBeInstanceOf(TabularData)
+            expect(listed.state).toBe('added')
+            expect(listed.source).toBe(null)
+            expect(requested).toEqual([])
+            // Not among the loader's resources, which a read study's resource is found in by index.
+            await expect(loader.getResource(0)).resolves.toBe(null)
         })
     })
 
