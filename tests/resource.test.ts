@@ -433,6 +433,66 @@ describe('TabularData', () => {
             expect(orphan.errorReason).toBe('No file worker.')
         })
 
+        it('refuses to load the data of a resource with no study, creating nothing', async () => {
+            const getWorker = vi.fn(() => workerDouble().asWorker)
+            const sourceless = new TabularData('Sourceless', undefined, getWorker)
+            const setup = vi.fn()
+            sourceless.addEventListener(TabularData.EVENTS.INITIAL_SETUP, setup, 'test')
+            await expect(sourceless.loadStudyData()).resolves.toBeUndefined()
+            expect(getWorker).not.toHaveBeenCalled()
+            expect(setup).not.toHaveBeenCalled()
+            expect(sourceless.state).toBe('added')
+        })
+
+        it('takes nothing from a reply that arrives after it was destroyed', async () => {
+            const double = workerDouble()
+            const tabular = new TabularData('Destroyed', study(), () => double.asWorker)
+            const loading = tabular.load()
+            await settle()
+            tabular.destroy()
+            double.worker.replyTo('setup-worker', {
+                tables: [{ configuration: columns, label: 'First', name: 'first', sections: [] }],
+            })
+            expect(await loading).toBe(false)
+            expect(tabular.state).toBe('destroyed')
+            expect(tabular.tables).toEqual([])
+        })
+
+        it('destroys the subcontexts built for a resource destroyed while they were built', async () => {
+            const double = workerDouble()
+            const tabular = new TabularData('Destroyed', study(), () => double.asWorker)
+            const destroy = vi.fn()
+            const sub = { destroy, id: 'child', name: 'child', state: 'ready' } as unknown as DataResource
+            modules.set('eeg', {
+                getResourceFromSerialized: () => {
+                    // Destroyed between the worker's reply and the subcontexts resolving.
+                    tabular.destroy()
+                    return sub
+                },
+            })
+            const loading = tabular.load()
+            await settle()
+            double.worker.replyTo('setup-worker', { studies: { eeg: [{ modality: 'eeg' }] }, tables: [] })
+            expect(await loading).toBe(false)
+            expect(destroy).toHaveBeenCalledTimes(1)
+            expect(tabular.subcontexts.size).toBe(0)
+            expect(tabular.childResources).toEqual([])
+        })
+
+        it('sends the labels given before it loaded once the load succeeds', async () => {
+            const double = workerDouble()
+            const tabular = new TabularData('Labelled', study(), () => double.asWorker)
+            tabular.labels = [{ name: 'early' }] as DataResource['labels']
+            const loading = tabular.load()
+            await settle()
+            expect(double.worker.postedFor('save-annotations')).toHaveLength(0)
+            double.worker.replyTo('setup-worker', { studies: {}, tables: [] })
+            expect(await loading).toBe(true)
+            const saved = double.worker.postedFor('save-annotations')
+            expect(saved).toHaveLength(1)
+            expect(saved[0].labels).toMatchObject([{ name: 'early' }])
+        })
+
         it('refuses to save the annotations of a resource that has not loaded', async () => {
             const unloaded = new TabularData('Unloaded', study(), () => workerDouble().asWorker)
             unloaded.labels = [{ name: 'label' }] as DataResource['labels']

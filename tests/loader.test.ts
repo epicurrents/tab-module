@@ -129,6 +129,12 @@ describe('TabDataLoader', () => {
             expect(context?.modality).toBe('tab')
         })
 
+        it('marks a study loaded from a file', async () => {
+            vi.spyOn(GenericStudyLoader.prototype, 'loadFromFile').mockResolvedValue(study())
+            const context = await loader.loadFromFile(new File(['a,b'], 'table.csv'))
+            expect(context?.modality).toBe('tab')
+        })
+
         it('passes a refused url through', async () => {
             vi.spyOn(GenericStudyLoader.prototype, 'loadFromUrl').mockResolvedValue(null)
             await expect(loader.loadFromUrl('https://example.test/table.csv')).resolves.toBe(null)

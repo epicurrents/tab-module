@@ -36,6 +36,8 @@ What that worker has to answer is the commission protocol:
 
 The setup commission carries the source url, its auth header and the clonable settings snapshot, and loading the data is part of it: the resource builds its tables as the setup resolves rather than from a later commission. The setup is the resource's load, so a resource reports `ready` only once its tables are in. A setup the worker refuses leaves the resource in the error state carrying the reason — the setup resolves a reply either way and never rejects, because the resource branches on `success` rather than catching. Saving annotations is the one commission that does reject, since it answers with nothing else to carry a reason.
 
+The service is the resource's to release. `destroy` shuts it down, a refused setup shuts down the service created for it, and a load superseded by an unload or a destroy shuts down its own, so core's `retryLoad` sets a failed resource up again on a new worker from the study it kept. Every `initial-setup` the resource opens with the 'before' phase is closed with 'after', whether the setup succeeded, was refused or was superseded by an unload; the phase says the setup is over, not that it succeeded. A resource destroyed while it loads dispatches nothing more.
+
 ## Tables
 
 A table is a column configuration plus named sections of rows, and the configuration is what every mutation is checked against: a row that does not match it in length, or holds a cell of the wrong constructor type, is refused as a whole and leaves the table as it was. An empty cell is the null itself rather than a falsy value, so a zero or an empty string is a value a column accepts or refuses like any other.

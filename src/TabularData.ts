@@ -30,8 +30,12 @@ export default class TabularData extends GenericDocumentResource implements Tabu
     protected _activeTable: TabularDataTable | null = null
     /** Gives the worker the service runs on, asked for only when the resource loads. */
     protected _getWorker: (() => Worker | null) | null
-    /** The load in flight, which a second caller joins rather than starting another. */
-    protected _loading: Promise<void> | null = null
+    /** Were the labels changed while there was no service to send them to; sent once the resource has loaded. */
+    protected _labelsPending = false
+    /** The load in flight, which a second caller joins rather than starting another. Resolves true on success. */
+    protected _loading: Promise<boolean> | null = null
+    /** The value of `_loadGeneration` the load in `_loading` started under; a superseded load is not joined. */
+    protected _loadingGeneration = 0
     protected _monitorActiveTable = true
     /** Preliminary number of tables before loading the actual data. */
     protected _numTables = 0
@@ -60,20 +64,14 @@ export default class TabularData extends GenericDocumentResource implements Tabu
             // state and the promise is dropped deliberately rather than by omission.
             void this.load()
         }, this.id)
-        // Send updated labels to service.
+        // Send updated labels to the service. A change made before the resource has loaded is held and sent when the
+        // load succeeds.
         this.onPropertyChange('labels', (value) => {
             if (!this._service) {
+                this._labelsPending = true
                 return
             }
-            // This one has no caller to report to, so the rejection is handled here. Left alone it
-            // is an unhandled rejection in an event handler, which no consumer can catch.
-            this._service.saveAnnotations({
-                events: [],
-                id: this.datasetId || this.name,
-                labels: value as AnnotationLabel[],
-            }).catch((reason: unknown) => {
-                Log.error(`Saving the updated labels failed: ${String(reason)}`, SCOPE)
-            })
+            this._saveLabels(value as AnnotationLabel[])
         }, this.id)
     }
 
@@ -186,6 +184,16 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         this._setPropertyValue('tables', [...this._tables, ...tables])
     }
 
+    destroy () {
+        // The service and its worker are the resource's own, which the base class does not know of. A load still
+        // running is superseded by `super`, which nothing here awaits ahead of, and closes its setup without
+        // dispatching on the destroyed resource.
+        this._getWorker = null
+        this._loading = null
+        this._releaseService()
+        super.destroy()
+    }
+
     getMainProperties () {
         const props = super.getMainProperties()
         if (this._state !== 'ready') {
@@ -204,6 +212,43 @@ export default class TabularData extends GenericDocumentResource implements Tabu
     }
 
     /**
+     * Close the `INITIAL_SETUP` a superseded load opened, so a listener pairing the two phases is not left waiting for
+     * an 'after' that never comes. A failed setup closes it the same way; the phase says the setup is over, not that
+     * it succeeded. A destroyed resource has removed its listeners and dropped its event bus, so nothing is dispatched
+     * on one.
+     */
+    protected _endSupersededSetup () {
+        if ((this._state as string) !== 'destroyed') {
+            this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'after')
+        }
+    }
+
+    /**
+     * Start loading the study data from `source`, or join the load already in flight. The setup commission is what
+     * loads the data, and a second one would build the tables of the first reply a second time. It would also replace
+     * the setup waiter list, leaving everything that joined the first load waiting on a list nothing notifies. A load
+     * superseded by an unload is not joined: it takes nothing from the worker's reply, so the caller starts its own.
+     * @param source - The study source to set the worker up for.
+     * @returns Promise resolving true once the data is in; false leaves the reason in `_errorReason`.
+     */
+    protected async _joinStudyDataLoad (source: StudyContext) {
+        if (this._loading && this._loadingGeneration === this._loadGeneration) {
+            Log.debug(`Study data is already loading, joining the load in progress.`, SCOPE)
+            return this._loading
+        }
+        const run = this._loadStudyData(source)
+        this._loading = run
+        this._loadingGeneration = this._loadGeneration
+        try {
+            return await run
+        } finally {
+            if (this._loading === run) {
+                this._loading = null
+            }
+        }
+    }
+
+    /**
      * Create the service and set the worker up with the study in `_source`, which loads the tables. A listed resource
      * also takes its preliminary table count from the study its listing read.
      */
@@ -216,8 +261,89 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         if (!this._numTables) {
             this._readSource(this._source)
         }
-        await this.loadStudyData(this._source)
-        return this._state !== 'error'
+        return this._joinStudyDataLoad(this._source)
+    }
+
+    /**
+     * Commission the worker for `source` and build the resource from its reply. A resource unloaded or destroyed while
+     * the worker or a subcontext module answers takes nothing from the reply: the subcontexts built for it are
+     * destroyed, a service created for the load is shut down, and the state is left to whatever superseded the load.
+     * @param source - The study source to set the worker up for.
+     * @returns Promise resolving true once the data is in; false leaves the reason in `_errorReason`.
+     */
+    protected async _loadStudyData (source: StudyContext) {
+        // Read before the first await; every await below is followed by a check against it.
+        const generation = this._loadGeneration
+        const held = this._service
+        const service = this._requireService()
+        if (!service) {
+            Log.error(`Cannot load the data of ${this.name}; there is no file worker for it.`, SCOPE)
+            this._errorReason = 'No file worker.'
+            return false
+        }
+        const created = held ? null : service
+        this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'before')
+        const response = await service.setupWorker(source)
+        if (this._isLoadSuperseded(generation)) {
+            this._releaseSupersededService(created)
+            this._endSupersededSetup()
+            return false
+        }
+        // Worker setup loads all the necessary data.
+        if (!response.success) {
+            this._errorReason = response.message || 'Failed to prepare worker.'
+            // A service created for a load that failed would keep its worker running for nothing: a retry creates
+            // its own.
+            if (created && this._service === created) {
+                this._releaseService()
+            }
+            this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'after')
+            return false
+        }
+        const tables = response.tables.map((template, i) => new TabDataTable(
+            template.name || `${this.name}-table-${this._tables.length + i + 1}`,
+            template.configuration,
+            template.label,
+            template.sections,
+            template.isMetadata,
+        ))
+        // Through `addTables` rather than into the array: that method is what registers the
+        // active-state monitor on each table, without which activating one of them neither
+        // deactivates the others nor reaches `activeTable`.
+        this.addTables(...tables)
+        if (response.studies) {
+            const loaded = [] as DataResource[]
+            for (const [modality, studies] of Object.entries(response.studies)) {
+                Log.debug(`Loading ${studies.length} subcontext(s) for modality '${modality}'.`, SCOPE)
+                const templates = studies.map(study => this.loadSubcontextFromTemplate(study))
+                const resources = await Promise.all(templates)
+                // A template whose module is not registered resolves null, and one that resolved
+                // a resource without an id cannot be keyed into the subcontext map.
+                loaded.push(...resources.filter(resource => resource?.id) as DataResource[])
+                if (this._isLoadSuperseded(generation)) {
+                    // Nothing else holds these yet, so they are destroyed here or never.
+                    for (const orphan of loaded) {
+                        if (orphan.state !== 'destroyed') {
+                            void orphan.destroy()
+                        }
+                    }
+                    this._releaseSupersededService(created)
+                    this._endSupersededSetup()
+                    return false
+                }
+            }
+            this.addSubcontexts(...loaded.map(s => [s.id, s] as [string, DataResource]))
+            // Notify about the subcontext change. A resource still loading announces it when it becomes ready.
+            if (this._state === 'ready') {
+                this.dispatchPropertyChangeEvent('state', 'ready', 'ready')
+            }
+        }
+        if (this._labelsPending) {
+            this._labelsPending = false
+            this._saveLabels(this._labels)
+        }
+        this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'after')
+        return true
     }
 
     /**
@@ -228,6 +354,48 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         if (meta?.numTables) {
             this._numTables = meta.numTables
         }
+    }
+
+    /**
+     * Let go of whatever service the failed attempt left, so the retry's load creates its own.
+     */
+    protected async _releaseFailedLoad (): Promise<void> {
+        await super._releaseFailedLoad()
+        this._releaseService()
+    }
+
+    /**
+     * Shut down the service and drop it. The shutdown is not awaited: it waits on an answer from the worker, which a
+     * worker that failed or is being terminated may never give, and nothing here depends on it.
+     */
+    protected _releaseService () {
+        const service = this._service
+        if (!service) {
+            return
+        }
+        this._service = null
+        Promise.resolve(service.destroy()).catch((reason: unknown) => {
+            Log.warn(`Shutting down the tab data worker of ${this.name} failed: ${String(reason)}`, SCOPE)
+        })
+    }
+
+    /**
+     * Shut down the service a superseded load created, so its worker does not outlive a load that set nothing up. A
+     * service the resource no longer holds has been released by whatever superseded the load, and one a later load
+     * has taken up is that load's to keep.
+     * @param created - The service the superseded load created; null when it used one the resource already had.
+     */
+    protected _releaseSupersededService (created: TabularDataService | null) {
+        if (
+            !created || this._service !== created || this._loadRun || this._state === 'ready'
+            || (this._loading && this._loadingGeneration === this._loadGeneration)
+        ) {
+            return
+        }
+        this._service = null
+        Promise.resolve(created.destroy()).catch((reason: unknown) => {
+            Log.warn(`Shutting down the tab data worker of a superseded load failed: ${String(reason)}`, SCOPE)
+        })
     }
 
     /**
@@ -243,73 +411,36 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         return this._service
     }
 
-    async loadStudyData (source: StudyContext = this._source as StudyContext) {
-        if (this._loading) {
-            // The setup commission is what loads the data, and a second one would build the tables
-            // of the first reply a second time. It would also replace the setup waiter list, leaving
-            // everything that joined the first load waiting on a list nothing notifies.
-            Log.debug(`Study data is already loading, joining the load in progress.`, SCOPE)
-            return this._loading
-        }
-        this._loading = this._loadStudyData(source)
-        try {
-            await this._loading
-        } finally {
-            this._loading = null
-        }
+    /**
+     * Send `labels` to the service. A label change has no caller to report to, so the rejection is handled here; left
+     * alone it is an unhandled rejection in an event handler, which no consumer can catch.
+     */
+    protected _saveLabels (labels: AnnotationLabel[]) {
+        this._service?.saveAnnotations({
+            events: [],
+            id: this.datasetId || this.name,
+            labels,
+        }).catch((reason: unknown) => {
+            Log.error(`Saving the updated labels failed: ${String(reason)}`, SCOPE)
+        })
     }
 
-    /**
-     * Commission the worker for `source` and build the resource from its reply.
-     *
-     * The outcome is reported through the resource state: a refused setup leaves it in the error
-     * state carrying the worker's reason.
-     * @param source - The study source to set the worker up for.
-     */
-    protected async _loadStudyData (source: StudyContext) {
-        const service = this._requireService()
-        if (!service) {
-            Log.error(`Cannot load the data of ${this.name}; there is no file worker for it.`, SCOPE)
-            this.errorReason = 'No file worker.'
-            this.state = 'error'
+    async loadStudyData (source: StudyContext | null = this._source) {
+        if (!source) {
+            Log.error(`Cannot load the data of ${this.name}; it has no source study.`, SCOPE)
             return
         }
-        this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'before')
-        const response = await service.setupWorker(source)
-        // Worker setup loads all the necessary data.
-        if (response.success) {
-            const tables = response.tables.map((template, i) => new TabDataTable(
-                template.name || `${this.name}-table-${this._tables.length + i + 1}`,
-                template.configuration,
-                template.label,
-                template.sections,
-                template.isMetadata,
-            ))
-            // Through `addTables` rather than into the array: that method is what registers the
-            // active-state monitor on each table, without which activating one of them neither
-            // deactivates the others nor reaches `activeTable`.
-            this.addTables(...tables)
-            if (response.studies) {
-                const loaded = [] as DataResource[]
-                for (const [modality, studies] of Object.entries(response.studies)) {
-                    Log.debug(`Loading ${studies.length} subcontext(s) for modality '${modality}'.`, SCOPE)
-                    const templates = studies.map(study => this.loadSubcontextFromTemplate(study))
-                    const resources = await Promise.all(templates)
-                    // A template whose module is not registered resolves null, and one that resolved
-                    // a resource without an id cannot be keyed into the subcontext map.
-                    loaded.push(...resources.filter(resource => resource?.id) as DataResource[])
-                }
-                this.addSubcontexts(...loaded.map(s => [s.id, s] as [string, DataResource]))
-                // Notify about the subcontext change. A resource still loading announces it when it becomes ready.
-                if (this._state === 'ready') {
-                    this.dispatchPropertyChangeEvent('state', 'ready', 'ready')
-                }
-            }
-        } else {
+        const generation = this._loadGeneration
+        const loaded = await this._joinStudyDataLoad(source)
+        // The outcome is reported through the resource state. A load run by `load` has its state set there; one
+        // asked for directly is failed here, carrying the reason the load gave. A superseded load is no failure.
+        const state = this._state as string
+        if (
+            !loaded && !this._isLoadSuperseded(generation)
+            && state !== 'loading' && state !== 'error' && state !== 'destroyed'
+        ) {
             this.state = 'error'
-            this.errorReason = response.message || 'Failed to prepare worker.'
         }
-        this.dispatchEvent(TabularData.EVENTS.INITIAL_SETUP, 'after')
     }
 
     loadSubcontextFromTemplate (template: DeepPartial<DataResource>): Promise<DataResource | null> {

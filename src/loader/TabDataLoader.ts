@@ -30,6 +30,19 @@ export default class TabDataLoader extends GenericStudyLoader {
     }
 
     /**
+     * Claim a loaded `study` for the tab modality. The format importers stamp no modality of their own, and a study
+     * read for a listed resource is refused unless it carries the one the resource was listed under, so every loading
+     * path claims it.
+     */
+    protected _claimAsTab (study: StudyContext | null): StudyContext | null {
+        if (!study) {
+            return null
+        }
+        study.modality = 'tab'
+        return study
+    }
+
+    /**
      * The importer's worker for this loader. The worker is the consumer's: this package ships none, so the importer
      * is asked for the one registered under this loader's own modality, and a resource asks for it when it loads.
      */
@@ -38,10 +51,8 @@ export default class TabDataLoader extends GenericStudyLoader {
     }
 
     createListedResource (listing: StudyListing) {
-        const tab = new TabularData(listing.name, undefined, () => this._getFileWorker())
-        // Kept out of `_resources`: that list is what a read study's resource is found in by index, and a listing
-        // entered between a read and its `getResource` would take the read study's place.
-        return tab
+        // Kept out of `_resources`, which is where a read study's resource is found by index.
+        return new TabularData(listing.name, undefined, () => this._getFileWorker())
     }
 
     async getResource (idx: number | string = -1): Promise<TabularDataResource | null> {
@@ -73,20 +84,14 @@ export default class TabDataLoader extends GenericStudyLoader {
     }
 
     async loadFromDirectory (dir: FileSystemItem, config?: ConfigStudyLoader): Promise<StudyContext | null> {
-        const context = await super.loadFromDirectory(dir, config)
-        if (!context) {
-            return null
-        }
-        context.modality = 'tab'
-        return context
+        return this._claimAsTab(await super.loadFromDirectory(dir, config))
+    }
+
+    async loadFromFile (file: File, config?: ConfigStudyLoader, preStudy?: StudyContext) {
+        return this._claimAsTab(await super.loadFromFile(file, config, preStudy))
     }
 
     async loadFromUrl (fileUrl: string, config?: ConfigStudyLoader, preStudy?: StudyContext) {
-        const context = await super.loadFromUrl(fileUrl, config, preStudy)
-        if (!context) {
-            return null
-        }
-        context.modality = 'tab'
-        return context
+        return this._claimAsTab(await super.loadFromUrl(fileUrl, config, preStudy))
     }
 }
