@@ -42,6 +42,7 @@ export default class TabularData extends GenericDocumentResource implements Tabu
     protected _service: TabularDataService | null = null
     protected _subcontexts: Map<string, DataResource> = new Map()
     protected _tables: TabularDataTable[] = []
+
     /**
      * Create a new tabular data resource. It starts no worker: the service is created, and the worker set up with the
      * study's tables, when the resource loads.
@@ -135,80 +136,6 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         this._tables.length = 0
         // Do this via addTables to ensure event monitoring is set up.
         this.addTables(...value)
-    }
-
-    addSubcontexts (...resources: [string, DataResource][]) {
-        const newResources = resources.filter(([id, resource]) => {
-            if (this._subcontexts.has(id)) {
-                Log.debug(`Subcontext with key '${id}' already exists. Skipping addition.`, SCOPE)
-                return false
-            }
-            if (this._childResources.find(r => r.id === resource.id)) {
-                Log.debug(`Child resource with ID '${resource.id}' already exists. Skipping addition.`, SCOPE)
-                return false
-            }
-            return true
-        })
-        const newSubcontexts = new Map(this._subcontexts)
-        for (const [id, resource] of newResources) {
-            newSubcontexts.set(id, resource)
-        }
-        this.childResources = [...this._childResources, ...newResources.map(([, r]) => r)]
-        this.subcontexts = newSubcontexts
-    }
-
-    addTables (...tables: TabularDataTable[]) {
-        // Monitor new tables for changes in active state.
-        for (const table of tables) {
-            table.onPropertyChange('isActive', (newValue) => {
-                if (!this._monitorActiveTable) {
-                    return
-                }
-                if (newValue) {
-                    // Deactivate the other tables of the resource, not just the ones added in the
-                    // same call: a table from an earlier call would otherwise stay active beside
-                    // this one, and two active tables is a state the setter cannot produce.
-                    for (const otherTable of this._tables) {
-                        if (otherTable !== table) {
-                            otherTable.isActive = false
-                        }
-                    }
-                    // The table itself, not the new value of its `isActive` property, which is the
-                    // boolean this handler was called with.
-                    this._setPropertyValue('activeTable', table)
-                } else if (this._activeTable?.id === table.id) {
-                    this._setPropertyValue('activeTable', null)
-                }
-            }, this.id)
-        }
-        this._setPropertyValue('tables', [...this._tables, ...tables])
-    }
-
-    destroy () {
-        // The service and its worker are the resource's own, which the base class does not know of. A load still
-        // running is superseded by `super`, which nothing here awaits ahead of, and closes its setup without
-        // dispatching on the destroyed resource.
-        this._getWorker = null
-        this._loading = null
-        this._releaseService()
-        super.destroy()
-    }
-
-    getMainProperties () {
-        const props = super.getMainProperties()
-        if (this._state !== 'ready') {
-            return props
-        }
-        // The contract of the map: each key is the message to translate and its value carries the
-        // parameters that interpolate into it. Keying by the count instead leaves the number to be
-        // rendered by itself, and makes two properties counting the same thing collide into one.
-        if (this.numTables) {
-            props.set('{n} tables', { n: this.numTables })
-        }
-        if (this._subcontexts.size) {
-            props.set('{n} studies', { n: this._subcontexts.size })
-        }
-        return props
     }
 
     /**
@@ -423,6 +350,80 @@ export default class TabularData extends GenericDocumentResource implements Tabu
         }).catch((reason: unknown) => {
             Log.error(`Saving the updated labels failed: ${String(reason)}`, SCOPE)
         })
+    }
+
+    addSubcontexts (...resources: [string, DataResource][]) {
+        const newResources = resources.filter(([id, resource]) => {
+            if (this._subcontexts.has(id)) {
+                Log.debug(`Subcontext with key '${id}' already exists. Skipping addition.`, SCOPE)
+                return false
+            }
+            if (this._childResources.find(r => r.id === resource.id)) {
+                Log.debug(`Child resource with ID '${resource.id}' already exists. Skipping addition.`, SCOPE)
+                return false
+            }
+            return true
+        })
+        const newSubcontexts = new Map(this._subcontexts)
+        for (const [id, resource] of newResources) {
+            newSubcontexts.set(id, resource)
+        }
+        this.childResources = [...this._childResources, ...newResources.map(([, r]) => r)]
+        this.subcontexts = newSubcontexts
+    }
+
+    addTables (...tables: TabularDataTable[]) {
+        // Monitor new tables for changes in active state.
+        for (const table of tables) {
+            table.onPropertyChange('isActive', (newValue) => {
+                if (!this._monitorActiveTable) {
+                    return
+                }
+                if (newValue) {
+                    // Deactivate the other tables of the resource, not just the ones added in the
+                    // same call: a table from an earlier call would otherwise stay active beside
+                    // this one, and two active tables is a state the setter cannot produce.
+                    for (const otherTable of this._tables) {
+                        if (otherTable !== table) {
+                            otherTable.isActive = false
+                        }
+                    }
+                    // The table itself, not the new value of its `isActive` property, which is the
+                    // boolean this handler was called with.
+                    this._setPropertyValue('activeTable', table)
+                } else if (this._activeTable?.id === table.id) {
+                    this._setPropertyValue('activeTable', null)
+                }
+            }, this.id)
+        }
+        this._setPropertyValue('tables', [...this._tables, ...tables])
+    }
+
+    destroy () {
+        // The service and its worker are the resource's own, which the base class does not know of. A load still
+        // running is superseded by `super`, which nothing here awaits ahead of, and closes its setup without
+        // dispatching on the destroyed resource.
+        this._getWorker = null
+        this._loading = null
+        this._releaseService()
+        super.destroy()
+    }
+
+    getMainProperties () {
+        const props = super.getMainProperties()
+        if (this._state !== 'ready') {
+            return props
+        }
+        // The contract of the map: each key is the message to translate and its value carries the
+        // parameters that interpolate into it. Keying by the count instead leaves the number to be
+        // rendered by itself, and makes two properties counting the same thing collide into one.
+        if (this.numTables) {
+            props.set('{n} tables', { n: this.numTables })
+        }
+        if (this._subcontexts.size) {
+            props.set('{n} studies', { n: this._subcontexts.size })
+        }
+        return props
     }
 
     async loadStudyData (source: StudyContext | null = this._source) {
